@@ -280,3 +280,34 @@ func TestGuestReconnectGetsSnapshotAndStaleSignalsAreDropped(t *testing.T) {
 		t.Fatal("stale negotiation leaked into new connection")
 	}
 }
+
+func TestParallelNegotiation(t *testing.T) {
+	host := &peer{send: make(chan envelope, 10)}
+	guest := &peer{id: "guest", policy: "auto", attempts: make(map[uint32]string), send: make(chan envelope, 10)}
+	rm := &room{host: host, guest: guest}
+	s := &server{}
+	send := func(kind, mode string, id uint32) bool {
+		e := msg(kind, mode)
+		e.ConnectionID = id
+		return s.routeLocked(rm, guest, "guest", e)
+	}
+	if !send("attempt", "direct", 1) || !send("attempt", "all", 2) || send("attempt", "direct", 3) {
+		t.Fatal("expected two concurrent negotiations")
+	}
+	if !send("release", "", 1) || send("attempt", "direct", 1) || !send("attempt", "direct", 3) {
+		t.Fatal("cannot reuse an old id")
+	}
+	e := msg("ice", "candidate")
+	e.PeerID = guest.id
+	e.ConnectionID = 1
+	s.routeLocked(rm, host, "host", e)
+	e.ConnectionID = 2
+	s.routeLocked(rm, host, "host", e)
+	if len(guest.send) != 1 || (<-guest.send).ConnectionID != 2 {
+		t.Fatal("stale ICE leaked")
+	}
+	guest.policy = "direct"
+	if !send("release", "", 2) || send("attempt", "all", 4) || send("attempt", "relay", 4) {
+		t.Fatal("guest changed host policy")
+	}
+}

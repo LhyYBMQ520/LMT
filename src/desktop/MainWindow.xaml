@@ -140,7 +140,14 @@
                 </Border>
                 <Border Grid.Row="1" Style="{StaticResource Card}" Margin="0,0,0,16" Background="{StaticResource SoftSurfaceBrush}">
                     <StackPanel>
-                        <TextBlock Text="03 / 邀请一起听" FontSize="19" FontWeight="SemiBold" />
+                        <DockPanel>
+                            <ComboBox DockPanel.Dock="Right" x:Name="ConnectionMode" SelectedIndex="0" MinWidth="110" ToolTip="房间连接策略，创建后生效">
+                                <ComboBoxItem Content="直连优先" />
+                                <ComboBoxItem Content="仅直连" />
+                                <ComboBoxItem Content="仅中继" />
+                            </ComboBox>
+                            <TextBlock Text="03 / 邀请一起听" FontSize="19" VerticalAlignment="Center" FontWeight="SemiBold" />
+                        </DockPanel>
                         <TextBox x:Name="ServerUrl" Text="http://localhost:18080" Margin="0,14,0,8" ToolTip="服务端 HTTPS 源站地址；localhost 允许 HTTP" TextChanged="ConnectionSettings_Changed" />
                         <PasswordBox x:Name="CreationKey" ToolTip="服务端创建密钥，可留空" PasswordChanged="ConnectionSettings_Changed" />
                         <TextBlock Text="创建密钥（服务端设置后填写，可留空）" Foreground="{StaticResource MutedBrush}" FontSize="10" Margin="0,4,0,0" />

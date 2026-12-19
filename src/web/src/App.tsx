@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { createPeers } from './peerManager';
 import { describeIcePath } from './icePath';
 import type { IcePath } from './icePath';
 import { bindMediaSession, requestPlaybackSession } from './mediaSession';
@@ -8,7 +9,7 @@ import { createMediaSessionAnchor } from './mediaSessionAnchor';
 
 type Song = { title: string; artist: string; album: string; playbackStatus: string; cover: string };
 type Phase = 'idle' | 'connecting' | 'connected' | 'closed' | 'error';
-type Message = { type: string; payload?: unknown; peerId?: string };
+type Message = { type: string; payload?: unknown; connectionId?: number };
 const unknown: Song = { title: '未知歌曲', artist: '未知艺术家', album: '等待房主分享歌曲信息', playbackStatus: 'unknown', cover: '' };
 const playback: Record<string, string> = { playing: '正在播放', paused: '房主已暂停', stopped: '房主已停止', unknown: '等待歌曲信息' };
 function Icon({ name, size = 20 }: { name: string; size?: number }) {
@@ -46,6 +47,7 @@ export default function App() {
   const [icePath, setIcePath] = useState<IcePath>({ summary: '尚未连接', detail: '连接后显示实际选中的 ICE 路径。' });
   const audio = useRef<HTMLAudioElement>(null);
   const socket = useRef<WebSocket | null>(null);
+  const manager = useRef<ReturnType<typeof createPeers> | null>(null);
   const peer = useRef<RTCPeerConnection | null>(null);
   const generation = useRef(0);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -59,7 +61,7 @@ export default function App() {
     generation.current++;
     timers.current.forEach(clearTimeout); timers.current = [];
     const ws = socket.current; socket.current = null; if (ws) { ws.onclose = null; ws.close(); }
-    const pc = peer.current; peer.current = null; pc?.close();
+    manager.current?.close(); manager.current = null; peer.current = null;
     mediaAnchor.current?.dispose(); mediaAnchor.current = null;
     if (audio.current) { audio.current.pause(); audio.current.srcObject = null; }
     setPlaying(false); setActive(false); setCaptureError('');
@@ -78,7 +80,8 @@ export default function App() {
       void pc.getStats().then(stats => {
         if (disposed || pc !== peer.current) return;
         if ((pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') && pc.connectionState === 'connected') {
-          setIcePath(describeIcePath(stats));
+          const path = describeIcePath(stats);
+          setIcePath({ ...path, detail: path.detail + '\n' + (manager.current?.diagnostics() ?? '') });
           stats.forEach(report => { if (report.type === 'inbound-rtp' && report.kind === 'audio') setNetwork(`抖动 ${Math.round((report.jitter ?? 0) * 1000)} ms`); });
         }
       }).catch(() => { if (!disposed && pc === peer.current && pc.connectionState === 'connected') setIcePath({ summary: 'ICE 路径信息暂不可用', detail: '浏览器未能提供连接统计，音频仍可正常传输。' }); })
@@ -122,50 +125,43 @@ export default function App() {
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/rooms/${roomId}/ws`);
     socket.current = ws;
     const live = () => generation.current === gen && socket.current === ws;
-    const send = (type: string, payload: unknown) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, payload })); };
+    const send = (type: string, payload: unknown, connectionId: number) => { if (live() && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, payload, connectionId })); };
     const connectionTimer = setTimeout(() => { if (live() && ws.readyState !== WebSocket.OPEN) { stop(); setPhase('error'); setError('服务器连接超时，请检查网络后重新连接。'); } }, 12000);
-    let audioConnectionTimer: ReturnType<typeof setTimeout> | undefined;
     timers.current.push(connectionTimer);
-    let pendingIce: RTCIceCandidateInit[] = [];
     let chain = Promise.resolve();
-    ws.onopen = () => { if (live()) { clearTimeout(connectionTimer); ws.send(JSON.stringify({ type: 'auth', role: 'guest', token })); } };
+    ws.onopen = () => { if (live()) { clearTimeout(connectionTimer); ws.send(JSON.stringify({ type: 'auth', role: 'guest', protocol: 2, token })); } };
     ws.onmessage = event => {
       chain = chain.then(async () => {
         if (!live()) return;
         const message = JSON.parse(event.data as string) as Message;
         switch (message.type) {
           case 'ready': {
-            const data = message.payload as { iceServers: RTCIceServer[]; expiresAt: string };
+            const data = message.payload as { policy?: 'auto' | 'relay' | 'direct'; iceServers: RTCIceServer[]; expiresAt: string };
             setExpiry(new Date(data.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
-            const pc = new RTCPeerConnection({ iceServers: data.iceServers }); peer.current = pc;
-            const updateIceState = () => {
-              if (!live() || peer.current !== pc) return;
-              const state = pc.iceConnectionState;
-              const labels: Record<string, string> = { new: '等待 ICE 连接', checking: 'ICE 检查中', disconnected: 'ICE 连接中断', failed: 'ICE 连接失败', closed: 'ICE 已关闭' };
-              const summary = labels[state];
-              if (summary) setIcePath({ summary, detail: '当前没有可确认的活动 ICE 路径。' });
-            };
-            pc.oniceconnectionstatechange = updateIceState;
-            setIcePath({ summary: 'ICE 检查中', detail: '正在收集候选并检查可用路径。' });
-            pc.onicecandidate = event => { if (live() && event.candidate) send('ice', event.candidate.toJSON()); };
-            pc.ontrack = event => { if (!live() || !audio.current) return; audio.current.srcObject = event.streams[0] ?? new MediaStream([event.track]); playLocal(); };
-            pc.onconnectionstatechange = () => {
-              if (!live()) return;
-              if (pc.connectionState === 'connected') { clearTimeout(audioConnectionTimer); setPhase('connected'); setNetwork('连接正常'); setError(''); }
-              else if (pc.connectionState === 'failed') { setPhase('error'); setIcePath({ summary: 'WebRTC 连接失败', detail: 'ICE 或 DTLS 连接失败，当前没有可用的音频路径。' }); setError('音频连接失败。请重连；跨网络仍失败时，房主需要检查 TURN 配置。'); mediaAnchor.current?.pause(); audio.current?.pause(); }
-              else if (pc.connectionState === 'disconnected') { setNetwork('连接中断'); setIcePath({ summary: 'WebRTC 连接中断', detail: '等待网络恢复后重新确认选中的 ICE 路径。' }); setError('音频连接中断，正在等待网络恢复，也可以点击重新连接。'); }
-            };
-            audioConnectionTimer = setTimeout(() => { if (live() && pc.connectionState !== 'connected') { setPhase('error'); setError('音频连接超时。请重新连接，或请房主检查 TURN 配置。'); } }, 30000);
-            timers.current.push(audioConnectionTimer);
+            setIcePath({ summary: 'ICE 检查中', detail: '正在检查可用路径。' });
+            manager.current = createPeers(data.iceServers ?? [], data.policy, {
+              send, visible: () => document.visibilityState !== 'hidden' && wantsPlayback.current,
+              use(pc, stream) {
+                if (!live() || !audio.current) return;
+                peer.current = pc;
+                if (audio.current.srcObject !== stream) {
+                  audio.current.srcObject = stream;
+                  if (wantsPlayback.current) playLocal(); else audio.current.pause();
+                }
+                setPhase('connected'); setNetwork('连接正常'); setError('');
+              },
+              interrupted() { setNetwork('连接中断'); setError('正在等待网络恢复。'); },
+              fail(reason) {
+                if (!live()) return;
+                const detail = manager.current?.diagnostics() || reason;
+                stop(); setPhase('error'); setError(reason); setNetwork('已断开');
+                setIcePath({ summary: '连接失败', detail });
+              },
+            });
             break;
           }
-          case 'offer': {
-            const pc = peer.current; if (!pc) throw new Error('尚未准备音频连接');
-            await pc.setRemoteDescription(message.payload as RTCSessionDescriptionInit); if (!live()) return;
-            for (const candidate of pendingIce) await pc.addIceCandidate(candidate); pendingIce = [];
-            const answer = await pc.createAnswer(); if (!live()) return; await pc.setLocalDescription(answer); send('answer', { type: answer.type, sdp: answer.sdp }); break;
-          }
-          case 'ice': { const candidate = message.payload as RTCIceCandidateInit; if (peer.current?.remoteDescription) await peer.current.addIceCandidate(candidate); else if (pendingIce.length < 256) pendingIce.push(candidate); break; }
+          case 'offer': case 'ice': case 'attempt_failed':
+            await manager.current?.signal(message.type, message.payload, message.connectionId); break;
           case 'metadata': { const data = message.payload as Song; setSong({ title: data.title || unknown.title, artist: data.artist || unknown.artist, album: data.album || '未知专辑', cover: /^data:image\/(jpeg|png|webp);base64,/.test(data.cover) ? data.cover : '', playbackStatus: data.playbackStatus in playback ? data.playbackStatus : 'unknown' }); break; }
           case 'capture_state': { const data = message.payload as { active: boolean; error: string }; setActive(data.active); setCaptureError(data.error || (data.active ? '' : '房主尚未开始捕获，或已停止分享音频。')); break; }
         }

@@ -10,7 +10,7 @@ using System.Threading.Channels;
 namespace desktop.Services;
 
 public record RoomInfo(string RoomId,string HostToken,string GuestToken,string GuestUrl,DateTimeOffset ExpiresAt);
-public sealed class RoomConnection : IAsyncDisposable
+public sealed class RoomConnection(string policy = "auto") : IAsyncDisposable
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly ClientWebSocket socket=new();
@@ -22,6 +22,7 @@ public sealed class RoomConnection : IAsyncDisposable
     public RoomInfo? Room {get;private set;}
     public event Func<JsonElement,Task>? Message;
     public event Action<string>? Closed;
+    public bool SupportsPolicy {get;private set;}
     public bool Connected=>socket.State==WebSocketState.Open;
     public Task ConnectAsync(string serverURL,string creationKey)
     {
@@ -46,13 +47,14 @@ public sealed class RoomConnection : IAsyncDisposable
         var ws=new UriBuilder(uri){Scheme=uri.Scheme=="https"?"wss":"ws",Path=$"/api/rooms/{Room.RoomId}/ws"};
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);timeout.CancelAfter(TimeSpan.FromSeconds(12));
         await socket.ConnectAsync(ws.Uri,timeout.Token);
-        await socket.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new{type="auth",role="host",token=Room.HostToken},Json)),WebSocketMessageType.Text,true,timeout.Token);
+        await socket.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new{type="auth",role="host",protocol=2,policy,token=Room.HostToken},Json)),WebSocketMessageType.Text,true,timeout.Token);
         sendTask=SendLoopAsync();receiveTask=ReceiveLoopAsync();
         await authenticated.Task.WaitAsync(timeout.Token);
+        if(policy!="auto" && !SupportsPolicy)throw new InvalidOperationException("所选策略需要新版 LMT 服务端。");
     }
-    public void Send(string type,object payload,string? peerId=null)
+    public void Send(string type,object payload,string? peerId=null,uint connectionId=0)
     {
-        if(!outgoing.Writer.TryWrite(JsonSerializer.Serialize(new{type,payload,peerId},Json)))throw new InvalidOperationException("信令队列已满，请重新创建房间。");
+        if(!outgoing.Writer.TryWrite(JsonSerializer.Serialize(new{type,payload,peerId,connectionId},Json)))throw new InvalidOperationException("信令队列已满，请重新创建房间。");
     }
     private async Task SendLoopAsync()
     {
@@ -64,7 +66,9 @@ public sealed class RoomConnection : IAsyncDisposable
         byte[] buffer=new byte[16*1024];
         try{while(!cancel.IsCancellationRequested){using var message=new MemoryStream();WebSocketReceiveResult result;
             do{result=await socket.ReceiveAsync(buffer,cancel.Token);if(result.MessageType==WebSocketMessageType.Close){var reason=socket.CloseStatusDescription??"服务器已关闭房间";authenticated.TrySetException(new InvalidOperationException(reason));Closed?.Invoke(reason);return;}if(message.Length+result.Count>800*1024)throw new InvalidOperationException("信令消息过大");message.Write(buffer,0,result.Count);}while(!result.EndOfMessage);
-            using var doc=JsonDocument.Parse(message.ToArray());if(Message!=null)await Message(doc.RootElement.Clone());if(doc.RootElement.GetProperty("type").GetString()=="ready")authenticated.TrySetResult();
+            using var doc=JsonDocument.Parse(message.ToArray());if(Message!=null)await Message(doc.RootElement.Clone());if(doc.RootElement.GetProperty("type").GetString()=="ready"){
+                SupportsPolicy=doc.RootElement.GetProperty("payload").TryGetProperty("policy",out var selected)&&selected.GetString()==policy;
+                authenticated.TrySetResult();}
         }}catch(OperationCanceledException){authenticated.TrySetCanceled();}catch(Exception ex){authenticated.TrySetException(ex);Closed?.Invoke("房间连接已断开："+ex.Message);}finally{cancel.Cancel();socket.Abort();}
     }
     public ValueTask DisposeAsync()

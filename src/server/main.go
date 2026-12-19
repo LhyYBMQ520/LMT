@@ -26,9 +26,10 @@ import (
 const maxMessage = 800 * 1024
 
 type envelope struct {
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-	PeerID  string          `json:"peerId,omitempty"`
+	ConnectionID uint32          `json:"connectionId,omitempty"`
+	Type         string          `json:"type"`
+	Payload      json.RawMessage `json:"payload,omitempty"`
+	PeerID       string          `json:"peerId,omitempty"`
 }
 type iceServer struct {
 	URLs       []string `json:"urls"`
@@ -43,11 +44,14 @@ type metadata struct {
 	Cover          string `json:"cover"`
 }
 type peer struct {
-	conn *websocket.Conn
-	send chan envelope
-	done chan struct{}
-	once sync.Once
-	id   string
+	policy   string
+	latest   uint32
+	attempts map[uint32]string
+	conn     *websocket.Conn
+	send     chan envelope
+	done     chan struct{}
+	once     sync.Once
+	id       string
 }
 
 func (p *peer) close() { p.once.Do(func() { close(p.done); _ = p.conn.Close() }) }
@@ -203,9 +207,11 @@ func (s *server) ws(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(maxMessage)
 	_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
 	var auth struct {
-		Type  string `json:"type"`
-		Role  string `json:"role"`
-		Token string `json:"token"`
+		Protocol int    `json:"protocol"`
+		Policy   string `json:"policy"`
+		Type     string `json:"type"`
+		Role     string `json:"role"`
+		Token    string `json:"token"`
 	}
 	if err = c.ReadJSON(&auth); err != nil {
 		_ = c.Close()
@@ -222,6 +228,9 @@ func (s *server) ws(w http.ResponseWriter, r *http.Request) {
 		if rm.host != nil {
 			deny = "房主已连接"
 		} else {
+			if auth.Protocol == 2 && (auth.Policy == "auto" || auth.Policy == "direct" || auth.Policy == "relay") {
+				p.policy = auth.Policy
+			}
 			rm.host = p
 		}
 	} else if auth.Role == "guest" && equal(auth.Token, rm.guestToken) {
@@ -230,7 +239,15 @@ func (s *server) ws(w http.ResponseWriter, r *http.Request) {
 		} else if rm.guest != nil {
 			deny = "房间已有一位访客"
 		} else {
-			rm.guest = p
+			if auth.Protocol == 2 && rm.host.policy != "" {
+				p.policy = rm.host.policy
+				p.attempts = make(map[uint32]string)
+			} else if rm.host.policy == "direct" || rm.host.policy == "relay" {
+				deny = "此连接策略需要刷新网页并使用新版客户端"
+			}
+			if deny == "" {
+				rm.guest = p
+			}
 		}
 	} else {
 		deny = "访问令牌无效"
@@ -242,7 +259,7 @@ func (s *server) ws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go p.writeLoop()
-	p.push(msg("ready", map[string]any{"iceServers": s.ice, "expiresAt": rm.expires, "peerId": p.id}))
+	p.push(msg("ready", map[string]any{"iceServers": s.ice, "policy": p.policy, "expiresAt": rm.expires, "peerId": p.id}))
 	if auth.Role == "guest" {
 		if rm.metadata != nil {
 			p.push(envelope{Type: "metadata", Payload: rm.metadata})
@@ -250,7 +267,7 @@ func (s *server) ws(w http.ResponseWriter, r *http.Request) {
 		if rm.capture != nil {
 			p.push(envelope{Type: "capture_state", Payload: rm.capture})
 		}
-		e := msg("guest_joined", nil)
+		e := msg("guest_joined", map[string]string{"policy": p.policy})
 		e.PeerID = p.id
 		rm.host.push(e)
 	}
@@ -348,7 +365,35 @@ func (s *server) routeLocked(rm *room, p *peer, role string, e envelope) bool {
 			rm.guest.push(envelope{Type: e.Type, Payload: rm.capture})
 		}
 		return true
-	case "offer", "answer", "ice":
+	case "attempt", "release":
+		if role != "guest" || p != rm.guest || p.attempts == nil || e.ConnectionID == 0 || len(e.Payload) > 64 {
+			return false
+		}
+		if e.Type == "attempt" {
+			var mode string
+			if json.Unmarshal(e.Payload, &mode) != nil || (mode != "direct" && mode != "relay" && mode != "all") ||
+				(p.policy != "auto" && mode != p.policy) || (p.policy == "auto" && mode == "relay") || len(p.attempts) >= 2 || e.ConnectionID <= p.latest {
+				return false
+			}
+			p.latest = e.ConnectionID
+			p.attempts[e.ConnectionID] = mode
+		} else {
+			delete(p.attempts, e.ConnectionID)
+		}
+		e.PeerID = p.id
+		if rm.host != nil {
+			rm.host.push(e)
+		}
+		return true
+	case "offer", "answer", "ice", "attempt_failed":
+		if e.Type == "attempt_failed" && (role != "host" || e.ConnectionID == 0) {
+			return false
+		}
+		if rm.guest != nil && (rm.guest.attempts != nil || e.ConnectionID != 0) {
+			if _, ok := rm.guest.attempts[e.ConnectionID]; !ok {
+				return true
+			} // late ICE after release
+		}
 		if len(e.Payload) > 128*1024 || !json.Valid(e.Payload) {
 			return false
 		}

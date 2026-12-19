@@ -184,8 +184,11 @@ public partial class MainWindow : Window
         CreateButton.IsEnabled = false;
         try
         {
-            var connection = new RoomConnection(); room = connection;
-            broadcast = new AudioBroadcast(connection);
+            ConnectionMode.IsEnabled = false;
+            var policy = ConnectionMode.SelectedIndex switch { 1 => "direct", 2 => "relay", _ => "auto" };
+            var connection = new RoomConnection(policy); room = connection;
+            broadcast = new AudioBroadcast(connection, policy);
+            broadcast.Diagnostic += Log;
             var currentBroadcast = broadcast;
             IcePathText.Text = "ICE：等待访客连接";
             broadcast.Status += text => _ = Dispatcher.InvokeAsync(() => { if (!closing && broadcast == currentBroadcast) ConnectionText.Text = text; });
@@ -216,7 +219,7 @@ public partial class MainWindow : Window
         });
         roomCleanupTask = Task.WhenAll(roomCleanupTask, cleanup);
         await roomCleanupTask;
-        if (!closing) { GuestLink.Text = ""; CopyButton.IsEnabled = false; CloseRoomButton.IsEnabled = false; CreateButton.IsEnabled = true; }
+        if (!closing) { ConnectionMode.IsEnabled = true; GuestLink.Text = ""; CopyButton.IsEnabled = false; CloseRoomButton.IsEnabled = false; CreateButton.IsEnabled = true; }
     }
     private async void CloseRoom_Click(object sender, RoutedEventArgs e) { await CloseRoomAsync(); ConnectionText.Text = "房间已关闭"; Log("房间已关闭，访问链接已失效。"); }
     private void Copy_Click(object sender, RoutedEventArgs e) { try { Clipboard.SetText(GuestLink.Text); Log("已复制访客链接。"); } catch (Exception ex) { Log("复制失败：" + ex.Message); } }
