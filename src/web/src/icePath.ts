@@ -82,6 +82,6 @@ export function describeIcePath(stats: RTCStatsReport): IcePath {
   const families = [...new Set([family(local), family(remote)])].join(' ↔ ');
   return {
     summary: `${route}${localRelay ? `（本端 ${relayAccess(local)}）` : ''} · ${protocols} · ${families}`,
-    detail: `本端（网页）：${describe(local)}\n对端（桌面）：${describe(remote)}\nTURN 接入协议仅在浏览器提供时显示；对端的接入协议通常不可见。本地候选及检查：${[...counts].map(([k,v])=>k+' '+v).join(' · ')}\n${quality}`,
+    detail: `本端（网页）：${describe(local)}\n对端（桌面）：${describe(remote)}\nTURN 接入协议仅在浏览器提供时显示；对端的接入协议通常不可见。\n本地候选及检查：${[...counts].map(([k,v])=>k+' '+v).join(' · ')}\n${quality}`,
   };
 }
